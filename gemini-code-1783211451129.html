@@ -1,0 +1,244 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>WebAR Location Pin App</title>
+    
+    <!-- Leaflet CSS for the Map -->
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        body, html { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; font-family: sans-serif; background: #000; }
+        
+        /* UI Overlay */
+        #ui-panel { position: absolute; bottom: 20px; left: 50%; transform: translateX(-50%); width: 90%; z-index: 9999; display: flex; gap: 10px; }
+        button { flex: 1; padding: 15px; font-size: 16px; font-weight: bold; border-radius: 8px; border: none; background: #007AFF; color: white; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        button:active { background: #0056b3; }
+        
+        #debug-info { position: absolute; top: 10px; left: 10px; color: white; z-index: 9999; background: rgba(0,0,0,0.5); padding: 10px; border-radius: 5px; font-size: 12px; pointer-events: none; }
+        #instruction { position: absolute; top: 60px; left: 50%; transform: translateX(-50%); width: 85%; color: white; z-index: 9999; background: rgba(0,0,0,0.7); padding: 10px; border-radius: 20px; font-size: 14px; text-align: center; pointer-events: none; }
+
+        /* Map Container */
+        #map-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 10; }
+        
+        /* AR Container */
+        #ar-container { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 20; display: none; }
+        #camera-feed { width: 100%; height: 100%; object-fit: cover; }
+        #ar-overlay { position: absolute; top: 0; left: 0; width: 100%; height: 100%; pointer-events: none; }
+    </style>
+</head>
+<body>
+
+    <div id="debug-info">Waiting for GPS...</div>
+    <div id="instruction" class="map-only">Tap the map to place a pin, or drop one here 👇</div>
+
+    <!-- The Map View -->
+    <div id="map-container"></div>
+
+    <!-- The AR View -->
+    <div id="ar-container">
+        <video id="camera-feed" autoplay playsinline></video>
+        <canvas id="ar-overlay"></canvas>
+    </div>
+
+    <div id="ui-panel">
+        <button id="btn-pin" class="map-only">📍 Drop Pin Here</button>
+        <button id="btn-toggle">📷 Open AR View</button>
+    </div>
+
+    <!-- Leaflet JS -->
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        // State Variables
+        let currentMode = 'map'; 
+        let myLoc = null;        
+        let pinLoc = null;       
+        let compassHeading = 0;  
+        
+        // DOM Elements
+        const mapContainer = document.getElementById('map-container');
+        const arContainer = document.getElementById('ar-container');
+        const video = document.getElementById('camera-feed');
+        const canvas = document.getElementById('ar-overlay');
+        const ctx = canvas.getContext('2d');
+        const debugInfo = document.getElementById('debug-info');
+        const instruction = document.getElementById('instruction');
+        const btnPin = document.getElementById('btn-pin');
+
+        // Initialize Map
+        const map = L.map('map-container').setView([0, 0], 2);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19 }).addTo(map);
+        let userMarker = null;
+        let droppedPinMarker = null;
+
+        // 1. Start GPS Tracking
+        if (navigator.geolocation) {
+            navigator.geolocation.watchPosition((position) => {
+                myLoc = {
+                    lat: position.coords.latitude,
+                    lng: position.coords.longitude,
+                    alt: position.coords.altitude || 0 
+                };
+                
+                // Update map user marker
+                if (!userMarker) {
+                    userMarker = L.circleMarker([myLoc.lat, myLoc.lng], {color: 'blue'}).addTo(map);
+                    map.setView([myLoc.lat, myLoc.lng], 18);
+                } else {
+                    userMarker.setLatLng([myLoc.lat, myLoc.lng]);
+                }
+                updateDebug();
+            }, (err) => console.warn("GPS Error: " + err.message), { enableHighAccuracy: true });
+        }
+
+        // 2. Button and Map Click Handlers
+        
+        // A. Drop pin at current location via button
+        btnPin.addEventListener('click', () => {
+            if (!myLoc) return alert("Waiting for GPS signal...");
+            pinLoc = { ...myLoc };
+            if (droppedPinMarker) map.removeLayer(droppedPinMarker);
+            droppedPinMarker = L.marker([pinLoc.lat, pinLoc.lng]).addTo(map);
+        });
+
+        // B. Place pin anywhere via map tap
+        map.on('click', (e) => {
+            pinLoc = {
+                lat: e.latlng.lat,
+                lng: e.latlng.lng,
+                alt: null // We don't know the altitude of a random map tap
+            };
+            
+            if (droppedPinMarker) map.removeLayer(droppedPinMarker);
+            droppedPinMarker = L.marker([pinLoc.lat, pinLoc.lng]).addTo(map);
+        });
+
+        // Toggle Views
+        document.getElementById('btn-toggle').addEventListener('click', async () => {
+            if (currentMode === 'map') {
+                if (!pinLoc) return alert("Please drop or tap a pin on the map first!");
+                
+                // Switch to AR
+                await startCamera();
+                requestCompassPermission();
+                mapContainer.style.display = 'none';
+                arContainer.style.display = 'block';
+                btnPin.style.display = 'none';
+                instruction.style.display = 'none';
+                document.getElementById('btn-toggle').innerText = "🗺️ Back to Map";
+                resizeCanvas();
+                currentMode = 'ar';
+                drawARLoop();
+            } else {
+                // Switch to Map
+                mapContainer.style.display = 'block';
+                arContainer.style.display = 'none';
+                btnPin.style.display = 'block';
+                instruction.style.display = 'block';
+                document.getElementById('btn-toggle').innerText = "📷 Open AR View";
+                currentMode = 'map';
+            }
+        });
+
+        // 3. Camera Setup
+        async function startCamera() {
+            try {
+                const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "environment" } });
+                video.srcObject = stream;
+            } catch (err) {
+                alert("Camera access denied or unavailable.");
+            }
+        }
+
+        // 4. Compass Setup
+        function requestCompassPermission() {
+            if (typeof DeviceOrientationEvent.requestPermission === 'function') {
+                DeviceOrientationEvent.requestPermission().then(response => {
+                    if (response == 'granted') window.addEventListener('deviceorientationabsolute', handleOrientation);
+                }).catch(console.error);
+            } else {
+                window.addEventListener('deviceorientationabsolute', handleOrientation);
+            }
+        }
+
+        function handleOrientation(event) {
+            let heading = event.webkitCompassHeading || Math.abs(event.alpha - 360);
+            compassHeading = heading;
+            updateDebug();
+        }
+
+        // 5. Math Calculations
+        function getDistance(lat1, lon1, lat2, lon2) {
+            const R = 6371e3; 
+            const φ1 = lat1 * Math.PI/180;
+            const φ2 = lat2 * Math.PI/180;
+            const Δφ = (lat2-lat1) * Math.PI/180;
+            const Δλ = (lon2-lon1) * Math.PI/180;
+            const a = Math.sin(Δφ/2) * Math.sin(Δφ/2) + Math.cos(φ1) * Math.cos(φ2) * Math.sin(Δλ/2) * Math.sin(Δλ/2);
+            return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+        }
+
+        function getBearing(lat1, lon1, lat2, lon2) {
+            const toRad = Math.PI / 180;
+            const y = Math.sin((lon2 - lon1) * toRad) * Math.cos(lat2 * toRad);
+            const x = Math.cos(lat1 * toRad) * Math.sin(lat2 * toRad) - Math.sin(lat1 * toRad) * Math.cos(lat2 * toRad) * Math.cos((lon2 - lon1) * toRad);
+            return (Math.atan2(y, x) * 180 / Math.PI + 360) % 360;
+        }
+
+        // 6. AR Render Loop
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+
+        function drawARLoop() {
+            if (currentMode !== 'ar') return;
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            if (myLoc && pinLoc) {
+                const distance = getDistance(myLoc.lat, myLoc.lng, pinLoc.lat, pinLoc.lng);
+                const bearing = getBearing(myLoc.lat, myLoc.lng, pinLoc.lat, pinLoc.lng);
+                const elevDiff = pinLoc.alt !== null && myLoc.alt !== null && pinLoc.alt !== 0 ? (pinLoc.alt - myLoc.alt).toFixed(1) : 'N/A';
+
+                let diff = bearing - compassHeading;
+                diff = (diff + 540) % 360 - 180; 
+
+                const cameraFOV = 60; 
+
+                if (Math.abs(diff) < cameraFOV) {
+                    const x = (canvas.width / 2) + (diff / (cameraFOV / 2)) * (canvas.width / 2);
+                    const y = canvas.height / 2; 
+
+                    // Draw Pin
+                    ctx.beginPath();
+                    ctx.arc(x, y, 25, 0, Math.PI * 2);
+                    ctx.fillStyle = 'red';
+                    ctx.fill();
+                    ctx.lineWidth = 3;
+                    ctx.strokeStyle = 'white';
+                    ctx.stroke();
+
+                    // Draw Text Box
+                    ctx.fillStyle = 'rgba(0,0,0,0.7)';
+                    ctx.fillRect(x - 70, y + 40, 140, 60);
+                    ctx.fillStyle = 'white';
+                    ctx.font = '16px Arial';
+                    ctx.textAlign = 'center';
+                    
+                    // Show distance in kilometers if over 1000m
+                    const distDisplay = distance > 1000 ? `${(distance/1000).toFixed(2)} km` : `${distance.toFixed(1)} m`;
+                    
+                    ctx.fillText(distDisplay, x, y + 65);
+                    ctx.fillText(`Elev: ${elevDiff}${elevDiff !== 'N/A' ? 'm' : ''}`, x, y + 85);
+                }
+            }
+            requestAnimationFrame(drawARLoop);
+        }
+
+        function updateDebug() {
+            if(myLoc) debugInfo.innerText = `GPS: ${myLoc.lat.toFixed(4)}, ${myLoc.lng.toFixed(4)} \nCompass: ${Math.round(compassHeading)}°`;
+        }
+    </script>
+</body>
+</html>
